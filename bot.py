@@ -492,6 +492,13 @@ class Bot:
         session = self.sessions.get(key)
         if text and session:
             session["text"] = text
+            if session.get("preview_message_id"):
+                try:
+                    api_call("deleteMessage", {
+                        "chat_id": chat_id,
+                        "message_id": session["preview_message_id"]})
+                except Exception:
+                    pass
             self.send_preview(chat_id, key, session)
         elif text:
             api_call("sendMessage", {"chat_id": chat_id,
