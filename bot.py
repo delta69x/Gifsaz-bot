@@ -47,16 +47,54 @@ STATE_FILE = Path(os.environ.get("STATE_PATH", BASE / "state.json"))
 CREDENTIAL = "custom.telegram"
 ALLOWED_HOSTS = ["api.telegram.org"]
 
-# Add more fonts here later: id -> (button label, font file).
-# IRANSans itself is a commercial font; the free file bundled for now is
-# Vazirmatn Bold (OFL, very close look, Persian + Latin). Drop a real
-# IRANSans .ttf into fonts/ and point this entry at it to swap.
+# Add more fonts here later: id -> ((en label, fa label), font file).
+# The bundled font is Vazirmatn Bold (OFL, Persian + Latin), so the
+# button says Vazirmatn — it is not IRANSans (commercial).
 FONTS = {
-    "iransans": ("IRANSans", BASE / "fonts" / "Vazirmatn-Bold.ttf"),
+    "vazirmatn": (("Vazirmatn", "وزیرمتن"),
+                  BASE / "fonts" / "Vazirmatn-Bold.ttf"),
 }
+DEFAULT_FONT = "vazirmatn"
 SIZES = [25, 50, 75]
-DEFAULT_FONT = "iransans"
 DEFAULT_SIZE = 50
+
+# Bot UI language, chosen by each user on /start (فارسی or English).
+STRINGS = {
+    "en": {
+        "welcome": "Send me a GIF and I'll write your text on the bottom "
+                   "of it.\nYou can send the GIF with a caption, or send "
+                   "the GIF first and the text after it.",
+        "please_gif": "Please send a GIF.",
+        "got_gif": "Got the GIF 👍 Now send me the text to write on "
+                   "the bottom of it.",
+        "send_gif_first": "Send me a GIF first 🙂",
+        "expired": "That GIF expired — send it again.",
+        "error": "Something went wrong making that GIF. Tap Confirm "
+                 "to try again, or send a new GIF.",
+        "confirm": "✅ Confirm",
+        "options": "Text: {text}\nFont: {font}   Size: {size}%\n"
+                   "Pick a font and size, then tap Confirm.",
+    },
+    "fa": {
+        "welcome": "یه گیف بفرست تا متنت رو پایینش بنویسم.\n"
+                   "می‌تونی گیف رو با کپشن بفرستی، یا اول گیف رو بفرستی "
+                   "و بعدش متن رو.",
+        "please_gif": "لطفاً یه گیف بفرست.",
+        "got_gif": "گیف رو گرفتم 👍 حالا متنی رو که می‌خوای پایینش "
+                   "نوشته بشه بفرست.",
+        "send_gif_first": "اول یه گیف بفرست 🙂",
+        "expired": "این گیف منقضی شده — دوباره بفرستش.",
+        "error": "یه مشکلی پیش اومد و گیف ساخته نشد. دوباره «تایید» "
+                 "رو بزن یا یه گیف جدید بفرست.",
+        "confirm": "✅ تایید",
+        "options": "متن: {text}\nفونت: {font}   اندازه: {size}٪\n"
+                   "فونت و اندازه رو انتخاب کن و بعد «تایید» رو بزن.",
+    },
+}
+
+
+def t(lang: str, key: str) -> str:
+    return STRINGS.get(lang, STRINGS["en"])[key]
 
 MAX_WIDTH = 640          # downscale wider GIFs to keep files sendable
 MAX_FRAMES = 300
@@ -284,11 +322,17 @@ def render_gif(src: Path, text: str, font_id: str, size_pct: int,
 
 
 # ---------------------------------------------------------------------- bot UI
-def keyboard(session: dict) -> dict:
+def font_label(font_id: str, lang: str) -> str:
+    labels = FONTS[font_id][0]
+    return labels[1] if lang == "fa" else labels[0]
+
+
+def keyboard(session: dict, lang: str) -> dict:
     font_row = [
-        {"text": ("✓ " if fid == session["font"] else "") + label,
+        {"text": ("✓ " if fid == session["font"] else "")
+                 + font_label(fid, lang),
          "callback_data": f"font:{fid}"}
-        for fid, (label, _) in FONTS.items()
+        for fid in FONTS
     ]
     size_row = [
         {"text": ("✓ " if s == session["size"] else "") + f"{s}%",
@@ -296,47 +340,72 @@ def keyboard(session: dict) -> dict:
         for s in SIZES
     ]
     return {"inline_keyboard": [font_row, size_row,
-                                [{"text": "✅ Confirm",
+                                [{"text": t(lang, "confirm"),
                                   "callback_data": "confirm"}]]}
 
 
-def options_text(session: dict) -> str:
-    return (f"Text: {session['text']}\n"
-            f"Font: {FONTS[session['font']][0]}   Size: {session['size']}%\n"
-            "Pick a font and size, then tap Confirm.")
+def options_text(session: dict, lang: str) -> str:
+    return t(lang, "options").format(
+        text=session["text"], font=font_label(session["font"], lang),
+        size=session["size"])
+
+
+def language_keyboard() -> dict:
+    return {"inline_keyboard": [[
+        {"text": "فارسی", "callback_data": "lang:fa"},
+        {"text": "English", "callback_data": "lang:en"},
+    ]]}
 
 
 class Bot:
     def __init__(self) -> None:
         self.offset = 0
         self.sessions: dict[str, dict] = {}
+        self.langs: dict[str, str] = {}
         if STATE_FILE.exists():
             state = json.loads(STATE_FILE.read_text())
             self.offset = state.get("offset", 0)
             self.sessions = state.get("sessions", {})
+            self.langs = state.get("langs", {})
 
     def save(self) -> None:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         STATE_FILE.write_text(json.dumps(
-            {"offset": self.offset, "sessions": self.sessions},
+            {"offset": self.offset, "sessions": self.sessions,
+             "langs": self.langs},
             ensure_ascii=False))
 
-    def send_options(self, chat_id: int, session: dict) -> None:
+    def lang(self, key: str) -> str:
+        return self.langs.get(key, "en")
+
+    def ask_language(self, chat_id: int) -> None:
         api_call("sendMessage", {
-            "chat_id": chat_id, "text": options_text(session),
-            "reply_markup": keyboard(session)})
+            "chat_id": chat_id,
+            "text": "زبان ربات رو انتخاب کن / Choose the bot language:",
+            "reply_markup": language_keyboard()})
+
+    def send_options(self, chat_id: int, key: str, session: dict) -> None:
+        lang = self.lang(key)
+        api_call("sendMessage", {
+            "chat_id": chat_id, "text": options_text(session, lang),
+            "reply_markup": keyboard(session, lang)})
 
     def handle_message(self, msg: dict) -> None:
         chat_id = msg["chat"]["id"]
         key = f"{chat_id}:{msg['from']['id']}"
         text = (msg.get("text") or "").strip()
 
-        if text.startswith("/start") or text.startswith("/help"):
-            api_call("sendMessage", {"chat_id": chat_id, "text":
-                     "Send me a GIF and I'll write your text on the bottom "
-                     "of it.\nYou can send the GIF with a caption, or send "
-                     "the GIF first and the text after it."})
+        if text.startswith("/start") or text.startswith("/language"):
+            self.ask_language(chat_id)
             return
+        if text.startswith("/help"):
+            if key in self.langs:
+                api_call("sendMessage", {"chat_id": chat_id,
+                         "text": t(self.lang(key), "welcome")})
+            else:
+                self.ask_language(chat_id)
+            return
+        lang = self.lang(key)
 
         media = msg.get("animation") or msg.get("document")
         if media:
@@ -345,7 +414,7 @@ class Bot:
             if not (msg.get("animation") or mime in
                     ("image/gif", "video/mp4") or name.endswith((".gif", ".mp4"))):
                 api_call("sendMessage", {"chat_id": chat_id,
-                         "text": "Please send a GIF."})
+                         "text": t(lang, "please_gif")})
                 return
             session = {"file_id": media["file_id"],
                        "ext": ".gif" if mime == "image/gif"
@@ -354,20 +423,19 @@ class Bot:
                        "text": (msg.get("caption") or "").strip()}
             self.sessions[key] = session
             if session["text"]:
-                self.send_options(chat_id, session)
+                self.send_options(chat_id, key, session)
             else:
                 api_call("sendMessage", {"chat_id": chat_id,
-                         "text": "Got the GIF 👍 Now send me the text to "
-                                 "write on the bottom of it."})
+                         "text": t(lang, "got_gif")})
             return
 
         session = self.sessions.get(key)
         if text and session and not session.get("text"):
             session["text"] = text
-            self.send_options(chat_id, session)
+            self.send_options(chat_id, key, session)
         elif text:
             api_call("sendMessage", {"chat_id": chat_id,
-                     "text": "Send me a GIF first 🙂"})
+                     "text": t(lang, "send_gif_first")})
 
     def handle_callback(self, cb: dict) -> None:
         chat_id = cb["message"]["chat"]["id"]
@@ -375,9 +443,17 @@ class Bot:
         session = self.sessions.get(key)
         data = cb.get("data") or ""
         api_call("answerCallbackQuery", {"callback_query_id": cb["id"]})
+        if data in ("lang:fa", "lang:en"):
+            self.langs[key] = data[5:]
+            api_call("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": cb["message"]["message_id"],
+                "text": t(data[5:], "welcome")})
+            return
+        lang = self.lang(key)
         if not session or not session.get("text"):
             api_call("sendMessage", {"chat_id": chat_id,
-                     "text": "That GIF expired — send it again."})
+                     "text": t(lang, "expired")})
             return
 
         if data.startswith("font:") and data[5:] in FONTS:
@@ -391,7 +467,8 @@ class Bot:
             return
         api_call("editMessageText", {
             "chat_id": chat_id, "message_id": cb["message"]["message_id"],
-            "text": options_text(session), "reply_markup": keyboard(session)})
+            "text": options_text(session, lang),
+            "reply_markup": keyboard(session, lang)})
 
     def confirm(self, chat_id: int, key: str, session: dict) -> None:
         api_call("sendChatAction", {"chat_id": chat_id, "action": "upload_document"})
@@ -415,8 +492,7 @@ class Bot:
             print(f"confirm failed: {exc}", flush=True)
             try:
                 api_call("sendMessage", {"chat_id": chat_id,
-                         "text": "Something went wrong making that GIF. "
-                                 "Tap Confirm to try again, or send a new GIF."})
+                         "text": t(self.lang(key), "error")})
             except Exception as exc2:
                 print(f"could not send error message: {exc2}", flush=True)
         finally:
