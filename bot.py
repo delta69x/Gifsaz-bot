@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Telegram GIF editor bot.
+
+Flow:
+  1. User sends a GIF (Telegram animation / .gif or .mp4 document),
+     optionally with the caption as the text.
+  2. If there is no caption, the bot asks for the text.
+  3. The bot replies with inline ("glass") buttons:
+       Font:  [IRANSans ✓]            (more fonts can be added in FONTS)
+       Size:  [25%] [50% ✓] [75%]
+              [✅ Confirm]
+  4. Confirm renders the text at the bottom of every frame and
+     sends the finished GIF back.
+
+The bot token never lives in this file. It is held in Muse's Secure
+Vault as the custom.telegram connection and swapped in on requests to
+api.telegram.org (see dynamic_credentials).
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont, ImageSequence
+
+sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+try:
+    from dynamic_credentials import dynamic_credential_entry  # noqa: E402
+except ImportError:  # external host: token comes from BOT_TOKEN instead
+    dynamic_credential_entry = None
+
+BASE = Path(__file__).resolve().parent
+WORK = BASE / "work"
+WORK.mkdir(exist_ok=True)
+# On Railway, point STATE_PATH at a mounted volume (e.g. /data/state.json)
+# so sessions and the update offset survive redeploys.
+STATE_FILE = Path(os.environ.get("STATE_PATH", BASE / "state.json"))
+CREDENTIAL = "custom.telegram"
+ALLOWED_HOSTS = ["api.telegram.org"]
+
+# Add more fonts here later: id -> (button label, font file).
+# IRANSans itself is a commercial font; the free file bundled for now is
+# Vazirmatn Bold (OFL, very close look, Persian + Latin). Drop a real
+# IRANSans .ttf into fonts/ and point this entry at it to swap.
+FONTS = {
+    "iransans": ("IRANSans", BASE / "fonts" / "Vazirmatn-Bold.ttf"),
+}
+SIZES = [25, 50, 75]
+DEFAULT_FONT = "iransans"
+DEFAULT_SIZE = 50
+
+MAX_WIDTH = 640          # downscale wider GIFs to keep files sendable
+MAX_FRAMES = 300
+MAX_SECONDS = 15
+
+
+# ---------------------------------------------------------------- Telegram API
+def _surrogate() -> str:
+    # On an external host there is no Secure Vault, so the token comes
+    # from the BOT_TOKEN environment variable set in the host's panel.
+    env_token = os.environ.get("BOT_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    # NOTE: the surrogate must go into the URL unquoted. The stock
+    # url_with_surrogate_path_segment() percent-encodes its colon
+    # (hsurr%3A...), which the credential swap does not recognise, and
+    # Telegram then answers 404. Verified 2026-12-26 against getMe.
+    entry = dynamic_credential_entry(CREDENTIAL)
+    surrogate = str(entry["surrogate"]).strip()
+    if not surrogate.startswith("hsurr:"):
+        raise RuntimeError("credential surrogate missing")
+    return surrogate
+
+
+def api_url(method: str) -> str:
+    assert ALLOWED_HOSTS == ["api.telegram.org"]
+    return f"https://api.telegram.org/bot{_surrogate()}/{method}"
+
+
+def file_url(file_path: str) -> str:
+    return f"https://api.telegram.org/file/bot{_surrogate()}/{file_path}"
+
+
+def api_call(method: str, params: dict | None = None,
+             files: dict | None = None, timeout: int = 60) -> dict:
+    url = api_url(method)
+    if files:
+        boundary = "----gifbot" + uuid.uuid4().hex
+        body = b""
+        for key, value in (params or {}).items():
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f'name="{key}"\r\n\r\n{value}\r\n').encode()
+        for key, path in files.items():
+            path = Path(path)
+            ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f'name="{key}"; filename="{path.name}"\r\n'
+                     f"Content-Type: {ctype}\r\n\r\n").encode()
+            body += path.read_bytes() + b"\r\n"
+        body += f"--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    else:
+        data = json.dumps(params or {}).encode()
+        req = urllib.request.Request(
+            url, data=data, method="POST",
+            headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode())
+    if not payload.get("ok"):
+        raise RuntimeError(f"Telegram {method} failed: {payload}")
+    return payload["result"]
+
+
+def download_file(file_id: str, dest: Path) -> Path:
+    info = api_call("getFile", {"file_id": file_id})
+    url = file_url(info["file_path"])
+    with urllib.request.urlopen(url, timeout=120) as resp:
+        dest.write_bytes(resp.read())
+    return dest
+
+
+# ------------------------------------------------------------------- rendering
+def load_frames(src: Path) -> tuple[list[Image.Image], list[int]]:
+    """Return (frames, durations_ms). Handles .gif directly, mp4/webm via ffmpeg."""
+    if src.suffix.lower() == ".gif":
+        img = Image.open(src)
+        frames, durations = [], []
+        for frame in ImageSequence.Iterator(img):
+            frames.append(frame.convert("RGB").copy())
+            durations.append(int(frame.info.get("duration", 100)) or 100)
+            if len(frames) >= MAX_FRAMES:
+                break
+        return frames, durations
+
+    probe = subprocess.run(
+        ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
+         "-show_entries", "stream=r_frame_rate,width,height:format=duration",
+         "-of", "json", str(src)], capture_output=True, text=True, check=True)
+    meta = json.loads(probe.stdout)
+    stream = meta["streams"][0]
+    num, _, den = stream["r_frame_rate"].partition("/")
+    fps = float(num) / float(den or 1) if float(num) else 15
+    fps = min(max(fps, 5), 20)
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+        subprocess.run(
+            ["ffmpeg", "-v", "quiet", "-i", str(src), "-t", str(MAX_SECONDS),
+             "-vf", f"fps={fps},scale='min({MAX_WIDTH},iw)':-2",
+             f"{tmp}/f%05d.png"], check=True)
+        paths = sorted(Path(tmp).glob("f*.png"))[:MAX_FRAMES]
+        frames = [Image.open(p).convert("RGB").copy() for p in paths]
+    if not frames:
+        raise RuntimeError("no frames could be read from that file")
+    return frames, [round(1000 / fps)] * len(frames)
+
+
+def wrap_text(draw: ImageDraw.ImageDraw, text: str,
+              font: ImageFont.FreeTypeFont, max_width: int) -> list[str]:
+    lines: list[str] = []
+    for paragraph in text.split("\n"):
+        words, current = paragraph.split(), ""
+        for word in words:
+            trial = f"{current} {word}".strip()
+            if draw.textlength(trial, font=font) <= max_width or not current:
+                current = trial
+            else:
+                lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+    return lines or [text]
+
+
+def is_rtl(text: str) -> bool:
+    return bool(re.search(r"[\u0590-\u08FF]", text))
+
+
+def draw_caption(frame: Image.Image, text: str, font_path: Path,
+                 size_pct: int) -> Image.Image:
+    img = frame.copy()
+    w, h = img.size
+    draw = ImageDraw.Draw(img)
+    # 50% = normal caption size (~8% of width); 25% half, 75% 1.5x.
+    font_px = max(12, round(w * 0.16 * size_pct / 100))
+    while True:
+        font = ImageFont.truetype(str(font_path), font_px)
+        lines = wrap_text(draw, text, font, int(w * 0.92))
+        widest = max(draw.textlength(line, font=font) for line in lines)
+        if (len(lines) <= 3 and widest <= w * 0.96) or font_px <= 12:
+            break
+        font_px = round(font_px * 0.9)
+    line_h = round(font_px * 1.25)
+    block_h = line_h * len(lines)
+    y = h - block_h - round(h * 0.04)
+    stroke = max(2, font_px // 12)
+    for line in lines:
+        kwargs = {"direction": "rtl", "language": "fa"} if is_rtl(line) else {}
+        draw.text((w / 2, y), line, font=font, fill="white", anchor="ma",
+                  stroke_width=stroke, stroke_fill="black", **kwargs)
+        y += line_h
+    return img
+
+
+def probe(src: Path) -> dict:
+    out = subprocess.run(
+        ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
+         "-show_entries",
+         "stream=width,height,r_frame_rate:format=duration,size,bit_rate",
+         "-of", "json", str(src)], capture_output=True, text=True, check=True)
+    meta = json.loads(out.stdout)
+    stream, fmt = meta["streams"][0], meta.get("format", {})
+    num, _, den = stream["r_frame_rate"].partition("/")
+    fps = float(num) / float(den or 1) if float(num) else 15
+    duration = float(fmt.get("duration") or 0)
+    size = int(fmt.get("size") or src.stat().st_size)
+    bitrate = int(fmt.get("bit_rate") or
+                  (size * 8 / duration if duration else 800_000))
+    return {"width": int(stream["width"]), "height": int(stream["height"]),
+            "fps": fps, "duration": duration, "size": size,
+            "bitrate": bitrate}
+
+
+def render_animation(src: Path, text: str, font_id: str, size_pct: int,
+                     dest: Path) -> Path:
+    """Overlay the caption with ffmpeg and return an MP4 animation.
+
+    Telegram GIFs are MP4 animations under the hood, so this returns the
+    GIF the same way it arrived: same dimensions, similar bitrate and
+    file size, playing inline as a normal GIF. Encoding frame-by-frame
+    to a real .gif with Pillow ballooned a 400 KB GIF to 21 MB.
+    """
+    info = probe(src)
+    w, h = info["width"], info["height"]
+    if w > 1280:
+        h = round(h * 1280 / w)
+        w = 1280
+    w, h = w // 2 * 2, h // 2 * 2  # h264 needs even dimensions
+    overlay = dest.with_suffix(".overlay.png")
+    blank = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw_caption(blank, text, FONTS[font_id][1], size_pct).save(overlay)
+    # Aim at the input's own bitrate so the result is about the same size.
+    bitrate = min(max(info["bitrate"], 200_000), 2_500_000)
+    fps = min(max(info["fps"], 5), 30)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-i", str(overlay),
+             "-filter_complex",
+             f"[0:v]fps={fps},scale={w}:{h}[bg];[bg][1:v]overlay=0:0:format=auto",
+             "-t", str(MAX_SECONDS), "-an", "-c:v", "libx264",
+             "-preset", "medium", "-crf", "23",
+             "-maxrate", str(bitrate), "-bufsize", str(bitrate * 2),
+             "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dest)],
+            check=True, capture_output=True, text=True)
+    finally:
+        overlay.unlink(missing_ok=True)
+    print(f"rendered {src.stat().st_size} -> {dest.stat().st_size} bytes",
+          flush=True)
+    return dest
+
+
+def render_gif(src: Path, text: str, font_id: str, size_pct: int,
+               dest: Path) -> Path:
+    """Pillow .gif fallback, only if the ffmpeg route fails."""
+    frames, durations = load_frames(src)
+    if frames[0].width > MAX_WIDTH:
+        ratio = MAX_WIDTH / frames[0].width
+        size = (MAX_WIDTH, round(frames[0].height * ratio))
+        frames = [f.resize(size, Image.LANCZOS) for f in frames]
+    font_path = FONTS[font_id][1]
+    out = [draw_caption(f, text, font_path, size_pct) for f in frames]
+    out[0].save(dest, save_all=True, append_images=out[1:],
+                duration=durations, loop=0, optimize=True)
+    return dest
+
+
+# ---------------------------------------------------------------------- bot UI
+def keyboard(session: dict) -> dict:
+    font_row = [
+        {"text": ("✓ " if fid == session["font"] else "") + label,
+         "callback_data": f"font:{fid}"}
+        for fid, (label, _) in FONTS.items()
+    ]
+    size_row = [
+        {"text": ("✓ " if s == session["size"] else "") + f"{s}%",
+         "callback_data": f"size:{s}"}
+        for s in SIZES
+    ]
+    return {"inline_keyboard": [font_row, size_row,
+                                [{"text": "✅ Confirm",
+                                  "callback_data": "confirm"}]]}
+
+
+def options_text(session: dict) -> str:
+    return (f"Text: {session['text']}\n"
+            f"Font: {FONTS[session['font']][0]}   Size: {session['size']}%\n"
+            "Pick a font and size, then tap Confirm.")
+
+
+class Bot:
+    def __init__(self) -> None:
+        self.offset = 0
+        self.sessions: dict[str, dict] = {}
+        if STATE_FILE.exists():
+            state = json.loads(STATE_FILE.read_text())
+            self.offset = state.get("offset", 0)
+            self.sessions = state.get("sessions", {})
+
+    def save(self) -> None:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(
+            {"offset": self.offset, "sessions": self.sessions},
+            ensure_ascii=False))
+
+    def send_options(self, chat_id: int, session: dict) -> None:
+        api_call("sendMessage", {
+            "chat_id": chat_id, "text": options_text(session),
+            "reply_markup": keyboard(session)})
+
+    def handle_message(self, msg: dict) -> None:
+        chat_id = msg["chat"]["id"]
+        key = f"{chat_id}:{msg['from']['id']}"
+        text = (msg.get("text") or "").strip()
+
+        if text.startswith("/start") or text.startswith("/help"):
+            api_call("sendMessage", {"chat_id": chat_id, "text":
+                     "Send me a GIF and I'll write your text on the bottom "
+                     "of it.\nYou can send the GIF with a caption, or send "
+                     "the GIF first and the text after it."})
+            return
+
+        media = msg.get("animation") or msg.get("document")
+        if media:
+            name = (media.get("file_name") or "").lower()
+            mime = media.get("mime_type") or ""
+            if not (msg.get("animation") or mime in
+                    ("image/gif", "video/mp4") or name.endswith((".gif", ".mp4"))):
+                api_call("sendMessage", {"chat_id": chat_id,
+                         "text": "Please send a GIF."})
+                return
+            session = {"file_id": media["file_id"],
+                       "ext": ".gif" if mime == "image/gif"
+                              or name.endswith(".gif") else ".mp4",
+                       "font": DEFAULT_FONT, "size": DEFAULT_SIZE,
+                       "text": (msg.get("caption") or "").strip()}
+            self.sessions[key] = session
+            if session["text"]:
+                self.send_options(chat_id, session)
+            else:
+                api_call("sendMessage", {"chat_id": chat_id,
+                         "text": "Got the GIF 👍 Now send me the text to "
+                                 "write on the bottom of it."})
+            return
+
+        session = self.sessions.get(key)
+        if text and session and not session.get("text"):
+            session["text"] = text
+            self.send_options(chat_id, session)
+        elif text:
+            api_call("sendMessage", {"chat_id": chat_id,
+                     "text": "Send me a GIF first 🙂"})
+
+    def handle_callback(self, cb: dict) -> None:
+        chat_id = cb["message"]["chat"]["id"]
+        key = f"{chat_id}:{cb['from']['id']}"
+        session = self.sessions.get(key)
+        data = cb.get("data") or ""
+        api_call("answerCallbackQuery", {"callback_query_id": cb["id"]})
+        if not session or not session.get("text"):
+            api_call("sendMessage", {"chat_id": chat_id,
+                     "text": "That GIF expired — send it again."})
+            return
+
+        if data.startswith("font:") and data[5:] in FONTS:
+            session["font"] = data[5:]
+        elif data.startswith("size:") and int(data[5:]) in SIZES:
+            session["size"] = int(data[5:])
+        elif data == "confirm":
+            self.confirm(chat_id, key, session)
+            return
+        else:
+            return
+        api_call("editMessageText", {
+            "chat_id": chat_id, "message_id": cb["message"]["message_id"],
+            "text": options_text(session), "reply_markup": keyboard(session)})
+
+    def confirm(self, chat_id: int, key: str, session: dict) -> None:
+        api_call("sendChatAction", {"chat_id": chat_id, "action": "upload_document"})
+        stamp = uuid.uuid4().hex[:8]
+        src = WORK / f"in-{stamp}{session['ext']}"
+        dest = WORK / f"out-{stamp}.mp4"
+        try:
+            download_file(session["file_id"], src)
+            try:
+                render_animation(src, session["text"], session["font"],
+                                 session["size"], dest)
+            except Exception as exc:
+                print(f"ffmpeg render failed, gif fallback: {exc}", flush=True)
+                dest = dest.with_suffix(".gif")
+                render_gif(src, session["text"], session["font"],
+                           session["size"], dest)
+            api_call("sendAnimation", {"chat_id": chat_id},
+                     files={"animation": dest}, timeout=180)
+            del self.sessions[key]
+        except Exception as exc:  # keep the session so Confirm can be retried
+            print(f"confirm failed: {exc}", flush=True)
+            try:
+                api_call("sendMessage", {"chat_id": chat_id,
+                         "text": "Something went wrong making that GIF. "
+                                 "Tap Confirm to try again, or send a new GIF."})
+            except Exception as exc2:
+                print(f"could not send error message: {exc2}", flush=True)
+        finally:
+            src.unlink(missing_ok=True)
+            dest.unlink(missing_ok=True)
+
+    def run(self) -> None:
+        # Startup must survive a transient connection error (e.g. the
+        # SSL WRONG_VERSION_NUMBER seen overnight 2026-12-26/27, which
+        # killed the process before polling even began). Retry with
+        # backoff instead of dying and waiting for the watchdog.
+        delay = 5
+        while True:
+            try:
+                me = api_call("getMe")
+                break
+            except Exception as exc:
+                print(f"startup error, retrying in {delay}s: {exc}",
+                      flush=True)
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+        print(f"running as @{me['username']}", flush=True)
+        while True:
+            try:
+                updates = api_call("getUpdates", {
+                    "offset": self.offset, "timeout": 30,
+                    "allowed_updates": ["message", "callback_query"]},
+                    timeout=40)
+            except Exception as exc:
+                print(f"poll error: {exc}", flush=True)
+                time.sleep(5)
+                continue
+            for update in updates:
+                self.offset = update["update_id"] + 1
+                try:
+                    if "message" in update:
+                        self.handle_message(update["message"])
+                    elif "callback_query" in update:
+                        self.handle_callback(update["callback_query"])
+                except Exception as exc:
+                    print(f"update error: {exc}", flush=True)
+                self.save()
+
+
+def selftest() -> None:
+    """Render a sample GIF locally (no Telegram) to verify the pipeline."""
+    src = WORK / "sample.gif"
+    frames = []
+    for i in range(12):
+        img = Image.new("RGB", (480, 360), (30 + i * 10, 60, 120))
+        d = ImageDraw.Draw(img)
+        d.ellipse([180 + i * 5, 90, 300 + i * 5, 210], fill=(240, 200, 80))
+        frames.append(img)
+    frames[0].save(src, save_all=True, append_images=frames[1:],
+                   duration=100, loop=0)
+    for pct in SIZES:
+        out = WORK / f"sample-{pct}.mp4"
+        render_animation(src, "سلام دنیا! Hello GIF", DEFAULT_FONT, pct, out)
+        print(out, out.stat().st_size, "bytes")
+    subprocess.run(["ffmpeg", "-v", "quiet", "-y", "-ss", "0.6",
+                    "-i", str(WORK / "sample-50.mp4"), "-frames:v", "1",
+                    str(WORK / "sample-preview.png")], check=True)
+    print("preview:", WORK / "sample-preview.png")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
+    else:
+        Bot().run()
