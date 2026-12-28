@@ -417,7 +417,7 @@ class Bot:
             "text": "زبان ربات رو انتخاب کن / Choose the bot language:",
             "reply_markup": language_keyboard()})
 
-    def render(self, session: dict) -> Path:
+    def render(self, session: dict, text: str | None = None) -> Path:
         """Download the original and render the caption; returns the file."""
         stamp = uuid.uuid4().hex[:8]
         src = Path(session.get("cache") or WORK / f"in-{stamp}{session['ext']}")
@@ -426,14 +426,16 @@ class Bot:
             if not src.exists():
                 download_file(session["file_id"], src)
             try:
-                render_animation(src, session["text"], session["font"],
+                render_animation(src, session["text"] if text is None else text,
+                                 session["font"],
                                  session["size"], dest,
                                  bw=session.get("bw", False))
             except Exception as exc:
                 print(f"ffmpeg render failed, gif fallback: {exc}",
                       flush=True)
                 dest = dest.with_suffix(".gif")
-                render_gif(src, session["text"], session["font"],
+                render_gif(src, session["text"] if text is None else text,
+                           session["font"],
                            session["size"], dest,
                            bw=session.get("bw", False))
             return dest
@@ -476,16 +478,20 @@ class Bot:
         session["preview_message_id"] = result["message_id"]
 
     def update_preview(self, chat_id: int, key: str, session: dict,
-                       message_id: int) -> None:
+                       message_id: int, force_render: bool = False) -> None:
         lang = self.lang(key)
-        if session.get("text"):
-            dest = self.render(session)
+        if session.get("text") or force_render:
+            # Color/B&W toggles re-render even before text exists, so
+            # the preview itself changes, not just the caption.
+            dest = self.render(session, text=session.get("text") or "")
+            caption = (options_text(session, lang) if session.get("text")
+                       else t(lang, "got_gif"))
             try:
                 result = api_call("editMessageMedia", {
                     "chat_id": chat_id, "message_id": message_id,
                     "media": json.dumps({
                         "type": "animation", "media": "attach://preview",
-                        "caption": options_text(session, lang)}),
+                        "caption": caption}),
                     "reply_markup": json.dumps(keyboard(session, lang))},
                     files={"preview": dest}, timeout=180)
             finally:
@@ -624,7 +630,8 @@ class Bot:
             return
         try:
             self.update_preview(chat_id, key, session,
-                                cb["message"]["message_id"])
+                                cb["message"]["message_id"],
+                                force_render=data.startswith("color:"))
         except Exception as exc:
             print(f"preview update failed: {exc}", flush=True)
             api_call("sendMessage", {"chat_id": chat_id,
