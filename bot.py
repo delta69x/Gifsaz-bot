@@ -72,6 +72,8 @@ STRINGS = {
         "error": "Something went wrong making that GIF. Tap Confirm "
                  "to try again, or send a new GIF.",
         "confirm": "✅ Confirm",
+        "color": "Color",
+        "bw": "Black & White",
         "options": "Text: {text}\nFont: {font}   Size: {size}%\n"
                    "Pick a font and size, then tap Confirm.",
     },
@@ -87,6 +89,8 @@ STRINGS = {
         "error": "یه مشکلی پیش اومد و گیف ساخته نشد. دوباره «تایید» "
                  "رو بزن یا یه گیف جدید بفرست.",
         "confirm": "✅ تایید",
+        "color": "رنگی",
+        "bw": "سیاه‌وسفید",
         "options": "متن: {text}\nفونت: {font}   اندازه: {size}٪\n"
                    "فونت و اندازه رو انتخاب کن و بعد «تایید» رو بزن.",
     },
@@ -269,7 +273,7 @@ def probe(src: Path) -> dict:
 
 
 def render_animation(src: Path, text: str, font_id: str, size_pct: int,
-                     dest: Path) -> Path:
+                     dest: Path, bw: bool = False) -> Path:
     """Overlay the caption with ffmpeg and return an MP4 animation.
 
     Telegram GIFs are MP4 animations under the hood, so this returns the
@@ -293,7 +297,9 @@ def render_animation(src: Path, text: str, font_id: str, size_pct: int,
         subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-i", str(overlay),
              "-filter_complex",
-             f"[0:v]fps={fps},scale={w}:{h}[bg];[bg][1:v]overlay=0:0:format=auto",
+             f"[0:v]fps={fps},scale={w}:{h}"
+             + (",hue=s=0" if bw else "")
+             + "[bg];[bg][1:v]overlay=0:0:format=auto",
              "-t", str(MAX_SECONDS), "-an", "-c:v", "libx264",
              "-preset", "veryfast", "-crf", "23",
              "-maxrate", str(bitrate), "-bufsize", str(bitrate * 2),
@@ -307,7 +313,7 @@ def render_animation(src: Path, text: str, font_id: str, size_pct: int,
 
 
 def render_gif(src: Path, text: str, font_id: str, size_pct: int,
-               dest: Path) -> Path:
+               dest: Path, bw: bool = False) -> Path:
     """Pillow .gif fallback, only if the ffmpeg route fails."""
     frames, durations = load_frames(src)
     if frames[0].width > MAX_WIDTH:
@@ -315,6 +321,8 @@ def render_gif(src: Path, text: str, font_id: str, size_pct: int,
         size = (MAX_WIDTH, round(frames[0].height * ratio))
         frames = [f.resize(size, Image.LANCZOS) for f in frames]
     font_path = FONTS[font_id][1]
+    if bw:
+        frames = [f.convert("L").convert("RGB") for f in frames]
     out = [draw_caption(f, text, font_path, size_pct) for f in frames]
     out[0].save(dest, save_all=True, append_images=out[1:],
                 duration=durations, loop=0, optimize=True)
@@ -357,7 +365,14 @@ def keyboard(session: dict, lang: str) -> dict:
          "callback_data": f"size:{s}"}
         for s in SIZES
     ]
-    return {"inline_keyboard": [font_row, size_row,
+    bw = session.get("bw", False)
+    color_row = [
+        {"text": ("" if bw else "✓ ") + t(lang, "color"),
+         "callback_data": "color:color"},
+        {"text": ("✓ " if bw else "") + t(lang, "bw"),
+         "callback_data": "color:bw"},
+    ]
+    return {"inline_keyboard": [font_row, size_row, color_row,
                                 [{"text": t(lang, "confirm"),
                                   "callback_data": "confirm"}]]}
 
@@ -412,13 +427,15 @@ class Bot:
                 download_file(session["file_id"], src)
             try:
                 render_animation(src, session["text"], session["font"],
-                                 session["size"], dest)
+                                 session["size"], dest,
+                                 bw=session.get("bw", False))
             except Exception as exc:
                 print(f"ffmpeg render failed, gif fallback: {exc}",
                       flush=True)
                 dest = dest.with_suffix(".gif")
                 render_gif(src, session["text"], session["font"],
-                           session["size"], dest)
+                           session["size"], dest,
+                           bw=session.get("bw", False))
             return dest
         finally:
             if not session.get("cache"):
@@ -525,7 +542,7 @@ class Bot:
             cache = WORK / f"cache-{uuid.uuid4().hex[:8]}.mp4"
             session = {"file_id": None if is_photo else media["file_id"],
                        "ext": ".mp4",
-                       "font": DEFAULT_FONT, "size": DEFAULT_SIZE,
+                       "font": DEFAULT_FONT, "size": DEFAULT_SIZE, "bw": False,
                        "text": (msg.get("caption") or "").strip(),
                        "cache": str(cache)}
             if is_photo:
@@ -593,6 +610,8 @@ class Bot:
             session["font"] = data[5:]
         elif data.startswith("size:") and int(data[5:]) in SIZES:
             session["size"] = int(data[5:])
+        elif data in ("color:color", "color:bw"):
+            session["bw"] = data == "color:bw"
         elif data == "confirm":
             if not session.get("text"):
                 api_call("sendMessage", {"chat_id": chat_id,
