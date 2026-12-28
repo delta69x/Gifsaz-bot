@@ -384,11 +384,75 @@ class Bot:
             "text": "زبان ربات رو انتخاب کن / Choose the bot language:",
             "reply_markup": language_keyboard()})
 
-    def send_options(self, chat_id: int, key: str, session: dict) -> None:
+    def render(self, session: dict) -> Path:
+        """Download the original and render the caption; returns the file."""
+        stamp = uuid.uuid4().hex[:8]
+        src = WORK / f"in-{stamp}{session['ext']}"
+        dest = WORK / f"out-{stamp}.mp4"
+        try:
+            download_file(session["file_id"], src)
+            try:
+                render_animation(src, session["text"], session["font"],
+                                 session["size"], dest)
+            except Exception as exc:
+                print(f"ffmpeg render failed, gif fallback: {exc}",
+                      flush=True)
+                dest = dest.with_suffix(".gif")
+                render_gif(src, session["text"], session["font"],
+                           session["size"], dest)
+            return dest
+        finally:
+            src.unlink(missing_ok=True)
+
+    def send_preview(self, chat_id: int, key: str, session: dict) -> None:
+        """Send the GIF back with the glass buttons under it.
+
+        Without text yet it is the original GIF; with text it is the
+        rendered preview, so font/size changes are visible before
+        Confirm sends the final GIF alone.
+        """
         lang = self.lang(key)
-        api_call("sendMessage", {
-            "chat_id": chat_id, "text": options_text(session, lang),
-            "reply_markup": keyboard(session, lang)})
+        if session.get("text"):
+            dest = self.render(session)
+            try:
+                result = api_call("sendAnimation", {
+                    "chat_id": chat_id,
+                    "caption": options_text(session, lang),
+                    "reply_markup": json.dumps(keyboard(session, lang))},
+                    files={"animation": dest}, timeout=180)
+            finally:
+                dest.unlink(missing_ok=True)
+            session["preview_file_id"] = result["animation"]["file_id"]
+        else:
+            result = api_call("sendAnimation", {
+                "chat_id": chat_id, "animation": session["file_id"],
+                "caption": t(lang, "got_gif"),
+                "reply_markup": keyboard(session, lang)})
+            session["preview_file_id"] = None
+        session["preview_message_id"] = result["message_id"]
+
+    def update_preview(self, chat_id: int, key: str, session: dict,
+                       message_id: int) -> None:
+        lang = self.lang(key)
+        if session.get("text"):
+            dest = self.render(session)
+            try:
+                result = api_call("editMessageMedia", {
+                    "chat_id": chat_id, "message_id": message_id,
+                    "media": json.dumps({
+                        "type": "animation", "media": "attach://preview",
+                        "caption": options_text(session, lang)}),
+                    "reply_markup": json.dumps(keyboard(session, lang))},
+                    files={"preview": dest}, timeout=180)
+            finally:
+                dest.unlink(missing_ok=True)
+            session["preview_file_id"] = result["animation"]["file_id"]
+            session["preview_message_id"] = message_id
+        else:
+            api_call("editMessageCaption", {
+                "chat_id": chat_id, "message_id": message_id,
+                "caption": t(lang, "got_gif"),
+                "reply_markup": keyboard(session, lang)})
 
     def handle_message(self, msg: dict) -> None:
         chat_id = msg["chat"]["id"]
@@ -422,17 +486,13 @@ class Bot:
                        "font": DEFAULT_FONT, "size": DEFAULT_SIZE,
                        "text": (msg.get("caption") or "").strip()}
             self.sessions[key] = session
-            if session["text"]:
-                self.send_options(chat_id, key, session)
-            else:
-                api_call("sendMessage", {"chat_id": chat_id,
-                         "text": t(lang, "got_gif")})
+            self.send_preview(chat_id, key, session)
             return
 
         session = self.sessions.get(key)
-        if text and session and not session.get("text"):
+        if text and session:
             session["text"] = text
-            self.send_options(chat_id, key, session)
+            self.send_preview(chat_id, key, session)
         elif text:
             api_call("sendMessage", {"chat_id": chat_id,
                      "text": t(lang, "send_gif_first")})
@@ -451,7 +511,7 @@ class Bot:
                 "text": t(data[5:], "welcome")})
             return
         lang = self.lang(key)
-        if not session or not session.get("text"):
+        if not session:
             api_call("sendMessage", {"chat_id": chat_id,
                      "text": t(lang, "expired")})
             return
@@ -461,32 +521,44 @@ class Bot:
         elif data.startswith("size:") and int(data[5:]) in SIZES:
             session["size"] = int(data[5:])
         elif data == "confirm":
+            if not session.get("text"):
+                api_call("sendMessage", {"chat_id": chat_id,
+                         "text": t(lang, "got_gif")})
+                return
             self.confirm(chat_id, key, session)
             return
         else:
             return
-        api_call("editMessageText", {
-            "chat_id": chat_id, "message_id": cb["message"]["message_id"],
-            "text": options_text(session, lang),
-            "reply_markup": keyboard(session, lang)})
+        try:
+            self.update_preview(chat_id, key, session,
+                                cb["message"]["message_id"])
+        except Exception as exc:
+            print(f"preview update failed: {exc}", flush=True)
+            api_call("sendMessage", {"chat_id": chat_id,
+                     "text": t(lang, "error")})
 
     def confirm(self, chat_id: int, key: str, session: dict) -> None:
-        api_call("sendChatAction", {"chat_id": chat_id, "action": "upload_document"})
-        stamp = uuid.uuid4().hex[:8]
-        src = WORK / f"in-{stamp}{session['ext']}"
-        dest = WORK / f"out-{stamp}.mp4"
+        """Send the final GIF alone — no caption, no buttons."""
         try:
-            download_file(session["file_id"], src)
-            try:
-                render_animation(src, session["text"], session["font"],
-                                 session["size"], dest)
-            except Exception as exc:
-                print(f"ffmpeg render failed, gif fallback: {exc}", flush=True)
-                dest = dest.with_suffix(".gif")
-                render_gif(src, session["text"], session["font"],
-                           session["size"], dest)
-            api_call("sendAnimation", {"chat_id": chat_id},
-                     files={"animation": dest}, timeout=180)
+            if session.get("preview_file_id"):
+                api_call("sendAnimation", {
+                    "chat_id": chat_id,
+                    "animation": session["preview_file_id"]})
+            else:
+                dest = self.render(session)
+                try:
+                    api_call("sendAnimation", {"chat_id": chat_id},
+                             files={"animation": dest}, timeout=180)
+                finally:
+                    dest.unlink(missing_ok=True)
+            if session.get("preview_message_id"):
+                try:
+                    api_call("editMessageReplyMarkup", {
+                        "chat_id": chat_id,
+                        "message_id": session["preview_message_id"],
+                        "reply_markup": {"inline_keyboard": []}})
+                except Exception:
+                    pass
             del self.sessions[key]
         except Exception as exc:  # keep the session so Confirm can be retried
             print(f"confirm failed: {exc}", flush=True)
@@ -495,9 +567,6 @@ class Bot:
                          "text": t(self.lang(key), "error")})
             except Exception as exc2:
                 print(f"could not send error message: {exc2}", flush=True)
-        finally:
-            src.unlink(missing_ok=True)
-            dest.unlink(missing_ok=True)
 
     def run(self) -> None:
         # Startup must survive a transient connection error (e.g. the
