@@ -61,10 +61,10 @@ DEFAULT_SIZE = 50
 # Bot UI language, chosen by each user on /start (فارسی or English).
 STRINGS = {
     "en": {
-        "welcome": "Send me a GIF and I'll write your text on the bottom "
+        "welcome": "Send me a GIF or a photo and I'll write your text on the bottom "
                    "of it.\nYou can send the GIF with a caption, or send "
                    "the GIF first and the text after it.",
-        "please_gif": "Please send a GIF.",
+        "please_gif": "Please send a GIF or a photo.",
         "got_gif": "Got the GIF 👍 Now send me the text to write on "
                    "the bottom of it.",
         "send_gif_first": "Send me a GIF first 🙂",
@@ -76,10 +76,10 @@ STRINGS = {
                    "Pick a font and size, then tap Confirm.",
     },
     "fa": {
-        "welcome": "یه گیف بفرست تا متنت رو پایینش بنویسم.\n"
+        "welcome": "یه گیف یا عکس بفرست تا متنت رو پایینش بنویسم.\n"
                    "می‌تونی گیف رو با کپشن بفرستی، یا اول گیف رو بفرستی "
                    "و بعدش متن رو.",
-        "please_gif": "لطفاً یه گیف بفرست.",
+        "please_gif": "لطفاً یه گیف یا عکس بفرست.",
         "got_gif": "گیف رو گرفتم 👍 حالا متنی رو که می‌خوای پایینش "
                    "نوشته بشه بفرست.",
         "send_gif_first": "اول یه گیف بفرست 🙂",
@@ -321,6 +321,24 @@ def render_gif(src: Path, text: str, font_id: str, size_pct: int,
     return dest
 
 
+
+def photo_to_animation(src: Path, dest: Path) -> Path:
+    """Turn a still photo into a short MP4 animation (a Telegram GIF)."""
+    with Image.open(src) as img:
+        w, h = img.size
+    if w > 1280:
+        h = round(h * 1280 / w)
+        w = 1280
+    w, h = max(2, w // 2 * 2), max(2, h // 2 * 2)
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-loop", "1", "-i", str(src),
+         "-t", "3", "-r", "15", "-vf", f"scale={w}:{h}",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+         "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dest)],
+        check=True, capture_output=True, text=True)
+    return dest
+
+
 # ---------------------------------------------------------------------- bot UI
 def font_label(font_id: str, lang: str) -> str:
     labels = FONTS[font_id][0]
@@ -425,11 +443,18 @@ class Bot:
             finally:
                 dest.unlink(missing_ok=True)
             session["preview_file_id"] = result["animation"]["file_id"]
-        else:
+        elif session.get("file_id"):
             result = api_call("sendAnimation", {
                 "chat_id": chat_id, "animation": session["file_id"],
                 "caption": t(lang, "got_gif"),
                 "reply_markup": keyboard(session, lang)})
+            session["preview_file_id"] = None
+        else:  # converted photo: upload it, keep its new file_id
+            result = api_call("sendAnimation", {
+                "chat_id": chat_id, "caption": t(lang, "got_gif"),
+                "reply_markup": json.dumps(keyboard(session, lang))},
+                files={"animation": Path(session["cache"])}, timeout=180)
+            session["file_id"] = result["animation"]["file_id"]
             session["preview_file_id"] = None
         session["preview_message_id"] = result["message_id"]
 
@@ -473,11 +498,16 @@ class Bot:
             return
         lang = self.lang(key)
 
-        media = msg.get("animation") or msg.get("document")
+        photo = msg.get("photo")
+        media = msg.get("animation") or msg.get("document") or (
+            photo[-1] if photo else None)
         if media:
             name = (media.get("file_name") or "").lower()
             mime = media.get("mime_type") or ""
-            if not (msg.get("animation") or mime in
+            is_photo = bool(photo) or mime in (
+                "image/jpeg", "image/png", "image/webp") or name.endswith(
+                (".jpg", ".jpeg", ".png", ".webp"))
+            if not (msg.get("animation") or is_photo or mime in
                     ("image/gif", "video/mp4") or name.endswith((".gif", ".mp4"))):
                 api_call("sendMessage", {"chat_id": chat_id,
                          "text": t(lang, "please_gif")})
@@ -492,20 +522,35 @@ class Bot:
                         "message_id": old["preview_message_id"]})
                 except Exception:
                     pass
-            session = {"file_id": media["file_id"],
-                       "ext": ".gif" if mime == "image/gif"
-                              or name.endswith(".gif") else ".mp4",
+            cache = WORK / f"cache-{uuid.uuid4().hex[:8]}.mp4"
+            session = {"file_id": None if is_photo else media["file_id"],
+                       "ext": ".mp4",
                        "font": DEFAULT_FONT, "size": DEFAULT_SIZE,
                        "text": (msg.get("caption") or "").strip(),
-                       "cache": str(WORK / f"cache-{uuid.uuid4().hex[:8]}"
-                                    f"{'.gif' if mime == 'image/gif' or name.endswith('.gif') else '.mp4'}")}
+                       "cache": str(cache)}
+            if is_photo:
+                # Convert the photo to a GIF (MP4 animation) up front,
+                # then the usual flow works on it unchanged.
+                raw = WORK / f"photo-{uuid.uuid4().hex[:8]}.jpg"
+                try:
+                    download_file(media["file_id"], raw)
+                    photo_to_animation(raw, cache)
+                except Exception as exc:
+                    print(f"photo conversion failed: {exc}", flush=True)
+                    api_call("sendMessage", {"chat_id": chat_id,
+                             "text": t(lang, "error")})
+                    return
+                finally:
+                    raw.unlink(missing_ok=True)
+            elif session["text"]:
+                pass
             self.sessions[key] = session
             self.send_preview(chat_id, key, session)
-            if not session["text"]:
+            if not session["text"] and not is_photo:
                 # Pre-download the original while the user types the
                 # text, so rendering the preview does not wait on it.
                 try:
-                    download_file(session["file_id"], Path(session["cache"]))
+                    download_file(session["file_id"], cache)
                 except Exception as exc:
                     print(f"cache download failed: {exc}", flush=True)
             return
