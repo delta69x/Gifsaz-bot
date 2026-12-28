@@ -295,7 +295,7 @@ def render_animation(src: Path, text: str, font_id: str, size_pct: int,
              "-filter_complex",
              f"[0:v]fps={fps},scale={w}:{h}[bg];[bg][1:v]overlay=0:0:format=auto",
              "-t", str(MAX_SECONDS), "-an", "-c:v", "libx264",
-             "-preset", "medium", "-crf", "23",
+             "-preset", "veryfast", "-crf", "23",
              "-maxrate", str(bitrate), "-bufsize", str(bitrate * 2),
              "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dest)],
             check=True, capture_output=True, text=True)
@@ -387,10 +387,11 @@ class Bot:
     def render(self, session: dict) -> Path:
         """Download the original and render the caption; returns the file."""
         stamp = uuid.uuid4().hex[:8]
-        src = WORK / f"in-{stamp}{session['ext']}"
+        src = Path(session.get("cache") or WORK / f"in-{stamp}{session['ext']}")
         dest = WORK / f"out-{stamp}.mp4"
         try:
-            download_file(session["file_id"], src)
+            if not src.exists():
+                download_file(session["file_id"], src)
             try:
                 render_animation(src, session["text"], session["font"],
                                  session["size"], dest)
@@ -402,7 +403,8 @@ class Bot:
                            session["size"], dest)
             return dest
         finally:
-            src.unlink(missing_ok=True)
+            if not session.get("cache"):
+                src.unlink(missing_ok=True)
 
     def send_preview(self, chat_id: int, key: str, session: dict) -> None:
         """Send the GIF back with the glass buttons under it.
@@ -481,6 +483,8 @@ class Bot:
                          "text": t(lang, "please_gif")})
                 return
             old = self.sessions.get(key)
+            if old and old.get("cache"):
+                Path(old["cache"]).unlink(missing_ok=True)
             if old and old.get("preview_message_id"):
                 try:
                     api_call("deleteMessage", {
@@ -492,22 +496,31 @@ class Bot:
                        "ext": ".gif" if mime == "image/gif"
                               or name.endswith(".gif") else ".mp4",
                        "font": DEFAULT_FONT, "size": DEFAULT_SIZE,
-                       "text": (msg.get("caption") or "").strip()}
+                       "text": (msg.get("caption") or "").strip(),
+                       "cache": str(WORK / f"cache-{uuid.uuid4().hex[:8]}"
+                                    f"{'.gif' if mime == 'image/gif' or name.endswith('.gif') else '.mp4'}")}
             self.sessions[key] = session
             self.send_preview(chat_id, key, session)
+            if not session["text"]:
+                # Pre-download the original while the user types the
+                # text, so rendering the preview does not wait on it.
+                try:
+                    download_file(session["file_id"], Path(session["cache"]))
+                except Exception as exc:
+                    print(f"cache download failed: {exc}", flush=True)
             return
 
         session = self.sessions.get(key)
         if text and session:
             session["text"] = text
-            if session.get("preview_message_id"):
+            old_preview = session.get("preview_message_id")
+            self.send_preview(chat_id, key, session)
+            if old_preview:
                 try:
                     api_call("deleteMessage", {
-                        "chat_id": chat_id,
-                        "message_id": session["preview_message_id"]})
+                        "chat_id": chat_id, "message_id": old_preview})
                 except Exception:
                     pass
-            self.send_preview(chat_id, key, session)
         elif text:
             api_call("sendMessage", {"chat_id": chat_id,
                      "text": t(lang, "send_gif_first")})
@@ -575,6 +588,8 @@ class Bot:
                         "chat_id": chat_id, "message_id": target})
                 except Exception as exc:
                     print(f"could not delete preview: {exc}", flush=True)
+            if session.get("cache"):
+                Path(session["cache"]).unlink(missing_ok=True)
             del self.sessions[key]
         except Exception as exc:  # keep the session so Confirm can be retried
             print(f"confirm failed: {exc}", flush=True)
