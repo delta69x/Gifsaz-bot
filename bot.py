@@ -332,7 +332,7 @@ def photo_to_animation(src: Path, dest: Path) -> Path:
     w, h = max(2, w // 2 * 2), max(2, h // 2 * 2)
     subprocess.run(
         ["ffmpeg", "-v", "error", "-y", "-loop", "1", "-i", str(src),
-         "-t", "3", "-r", "15", "-vf", f"scale={w}:{h}",
+         "-t", "0.5", "-r", "15", "-vf", f"scale={w}:{h}",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
          "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dest)],
         check=True, capture_output=True, text=True)
