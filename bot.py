@@ -480,6 +480,14 @@ class Bot:
                 api_call("sendMessage", {"chat_id": chat_id,
                          "text": t(lang, "please_gif")})
                 return
+            old = self.sessions.get(key)
+            if old and old.get("preview_message_id"):
+                try:
+                    api_call("deleteMessage", {
+                        "chat_id": chat_id,
+                        "message_id": old["preview_message_id"]})
+                except Exception:
+                    pass
             session = {"file_id": media["file_id"],
                        "ext": ".gif" if mime == "image/gif"
                               or name.endswith(".gif") else ".mp4",
@@ -532,7 +540,8 @@ class Bot:
                 api_call("sendMessage", {"chat_id": chat_id,
                          "text": t(lang, "got_gif")})
                 return
-            self.confirm(chat_id, key, session)
+            self.confirm(chat_id, key, session,
+                         cb["message"]["message_id"])
             return
         else:
             return
@@ -544,8 +553,9 @@ class Bot:
             api_call("sendMessage", {"chat_id": chat_id,
                      "text": t(lang, "error")})
 
-    def confirm(self, chat_id: int, key: str, session: dict) -> None:
-        """Send the final GIF alone — no caption, no buttons."""
+    def confirm(self, chat_id: int, key: str, session: dict,
+                preview_message_id: int | None = None) -> None:
+        """Send the final GIF alone, then delete the preview entirely."""
         try:
             if session.get("preview_file_id"):
                 api_call("sendAnimation", {
@@ -558,14 +568,13 @@ class Bot:
                              files={"animation": dest}, timeout=180)
                 finally:
                     dest.unlink(missing_ok=True)
-            if session.get("preview_message_id"):
+            target = preview_message_id or session.get("preview_message_id")
+            if target:
                 try:
-                    api_call("editMessageReplyMarkup", {
-                        "chat_id": chat_id,
-                        "message_id": session["preview_message_id"],
-                        "reply_markup": {"inline_keyboard": []}})
-                except Exception:
-                    pass
+                    api_call("deleteMessage", {
+                        "chat_id": chat_id, "message_id": target})
+                except Exception as exc:
+                    print(f"could not delete preview: {exc}", flush=True)
             del self.sessions[key]
         except Exception as exc:  # keep the session so Confirm can be retried
             print(f"confirm failed: {exc}", flush=True)
