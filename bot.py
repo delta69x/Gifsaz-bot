@@ -55,7 +55,7 @@ FONTS = {
                   BASE / "fonts" / "Vazirmatn-Bold.ttf"),
 }
 DEFAULT_FONT = "vazirmatn"
-SIZES = [25, 50, 75]
+SIZES = (25, 40, 50, 60, 75)
 DEFAULT_SIZE = 50
 
 # Bot UI language, chosen by each user on /start (فارسی or English).

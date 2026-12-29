@@ -3,7 +3,7 @@
 Free and open-source text-on-GIF writer.
 
 Telegram GIF editor bot (@gifsazxbot): send a GIF plus text, pick font
-and size (25% / 50% / 75%) with the inline buttons, tap Confirm, and the
+and size (25% / 40% / 50% / 60% / 75%) with the inline buttons, tap Confirm, and the
 captioned GIF comes back as a normal inline GIF.
 
 ## Run on Railway
