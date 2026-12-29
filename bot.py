@@ -65,8 +65,8 @@ STRINGS = {
                    "of it.\nYou can send the GIF with a caption, or send "
                    "the GIF first and the text after it.",
         "please_gif": "Please send a GIF or a photo.",
-        "got_gif": "Got the GIF 👍 Now send me the text to write on "
-                   "the bottom of it.",
+        "got_gif": "Got it 👍 Send me the text to write on the bottom "
+                   "of it, or tap Confirm to get the GIF as-is.",
         "send_gif_first": "Send me a GIF first 🙂",
         "expired": "That GIF expired — send it again.",
         "error": "Something went wrong making that GIF. Tap Confirm "
@@ -82,8 +82,8 @@ STRINGS = {
                    "می‌تونی گیف رو با کپشن بفرستی، یا اول گیف رو بفرستی "
                    "و بعدش متن رو.",
         "please_gif": "لطفاً یه گیف یا عکس بفرست.",
-        "got_gif": "گیف رو گرفتم 👍 حالا متنی رو که می‌خوای پایینش "
-                   "نوشته بشه بفرست.",
+        "got_gif": "گرفتم 👍 متنی رو که می‌خوای پایینش نوشته بشه بفرست، "
+                   "یا «تایید» رو بزن تا خود گیف رو بگیری.",
         "send_gif_first": "اول یه گیف بفرست 🙂",
         "expired": "این گیف منقضی شده — دوباره بفرستش.",
         "error": "یه مشکلی پیش اومد و گیف ساخته نشد. دوباره «تایید» "
@@ -619,10 +619,6 @@ class Bot:
         elif data in ("color:color", "color:bw"):
             session["bw"] = data == "color:bw"
         elif data == "confirm":
-            if not session.get("text"):
-                api_call("sendMessage", {"chat_id": chat_id,
-                         "text": t(lang, "got_gif")})
-                return
             self.confirm(chat_id, key, session,
                          cb["message"]["message_id"])
             return
@@ -641,10 +637,11 @@ class Bot:
                 preview_message_id: int | None = None) -> None:
         """Send the final GIF alone, then delete the preview entirely."""
         try:
-            if session.get("preview_file_id"):
+            if session.get("preview_file_id") or session.get("file_id"):
                 api_call("sendAnimation", {
                     "chat_id": chat_id,
-                    "animation": session["preview_file_id"]})
+                    "animation": session.get("preview_file_id")
+                                 or session["file_id"]})
             else:
                 dest = self.render(session)
                 try:
