@@ -50,9 +50,12 @@ ALLOWED_HOSTS = ["api.telegram.org"]
 # Add more fonts here later: id -> ((en label, fa label), font file).
 # The bundled font is Vazirmatn Bold (OFL, Persian + Latin), so the
 # button says Vazirmatn — it is not IRANSans (commercial).
+# id -> ((English label, Persian label), font file, variation weight)
 FONTS = {
     "vazirmatn": (("Vazirmatn", "وزیرمتن"),
-                  BASE / "fonts" / "Vazirmatn-Bold.ttf"),
+                  BASE / "fonts" / "Vazirmatn-Bold.ttf", None),
+    "parastoo": (("Parastoo", "پرستو"),
+                 BASE / "fonts" / "Parastoo.ttf", 700),
 }
 DEFAULT_FONT = "vazirmatn"
 SIZES = (25, 40, 50, 60, 75)
@@ -227,8 +230,10 @@ def is_rtl(text: str) -> bool:
     return bool(re.search(r"[\u0590-\u08FF]", text))
 
 
-def draw_caption(frame: Image.Image, text: str, font_path: Path,
+def draw_caption(frame: Image.Image, text: str,
+                 font_spec: tuple[Path, int | None],
                  size_pct: int) -> Image.Image:
+    font_path, weight = font_spec
     img = frame.copy()
     w, h = img.size
     draw = ImageDraw.Draw(img)
@@ -236,6 +241,8 @@ def draw_caption(frame: Image.Image, text: str, font_path: Path,
     font_px = max(12, round(w * 0.16 * size_pct / 100))
     while True:
         font = ImageFont.truetype(str(font_path), font_px)
+        if weight:  # variable font: pin the bold instance
+            font.set_variation_by_axes([weight])
         lines = wrap_text(draw, text, font, int(w * 0.92))
         widest = max(draw.textlength(line, font=font) for line in lines)
         if (len(lines) <= 3 and widest <= w * 0.96) or font_px <= 12:
@@ -289,7 +296,7 @@ def render_animation(src: Path, text: str, font_id: str, size_pct: int,
     w, h = w // 2 * 2, h // 2 * 2  # h264 needs even dimensions
     overlay = dest.with_suffix(".overlay.png")
     blank = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    draw_caption(blank, text, FONTS[font_id][1], size_pct).save(overlay)
+    draw_caption(blank, text, FONTS[font_id][1:], size_pct).save(overlay)
     # Aim at the input's own bitrate so the result is about the same size.
     bitrate = min(max(info["bitrate"], 200_000), 2_500_000)
     fps = min(max(info["fps"], 5), 30)
@@ -320,10 +327,10 @@ def render_gif(src: Path, text: str, font_id: str, size_pct: int,
         ratio = MAX_WIDTH / frames[0].width
         size = (MAX_WIDTH, round(frames[0].height * ratio))
         frames = [f.resize(size, Image.LANCZOS) for f in frames]
-    font_path = FONTS[font_id][1]
+    font_spec = FONTS[font_id][1:]
     if bw:
         frames = [f.convert("L").convert("RGB") for f in frames]
-    out = [draw_caption(f, text, font_path, size_pct) for f in frames]
+    out = [draw_caption(f, text, font_spec, size_pct) for f in frames]
     out[0].save(dest, save_all=True, append_images=out[1:],
                 duration=durations, loop=0, optimize=True)
     return dest
